@@ -3,140 +3,113 @@
 
 using System;
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 
 namespace SharpAllocators;
 
 /// <summary>
-/// An arena allocator that allocates a large block of native memory upfront
-/// and hands out slices via bump-pointer allocation. All allocations can be
-/// freed at once by calling <see cref="Reset"/>.
+/// A fixed-capacity bump allocator that hands out contiguous slices of memory from a single
+/// block of memory allocated up front.
 /// </summary>
 /// <remarks>
 /// <para>
-/// Allocations are served sequentially from the current chunk. When the current chunk cannot
-/// satisfy a request, a new chunk is appended to a linked list, with a capacity of either twice
-/// the previous chunk's capacity or the requested size, whichever is larger. Chunks are never
-/// released individually until <see cref="Dispose"/> is called.
+/// The arena takes one block of <c>sizeInBytes</c> bytes from a backing <see cref="IAllocator"/>
+/// when it is constructed, and then serves allocations by bumping a cursor forward from the
+/// first byte of that block. Every allocation returns the next free region, so allocations are
+/// contiguous and in increasing address order.
 /// </para>
 /// <para>
-/// The arena keeps its bookkeeping in unmanaged memory and is a value type wrapping a single
-/// pointer; instances are cheap to copy, but all copies share the same state. The allocator
-/// is not thread-safe.
+/// The arena never grows. When the requested allocation does not fit in the remaining space,
+/// <see cref="Allocate{T}(nuint)"/> throws an <see cref="OutOfMemoryException"/> and leaves the
+/// arena unchanged.
+/// </para>
+/// <para>
+/// Individual allocations cannot be released: <see cref="Free{T}(T*)"/> is a no-op. Use
+/// <see cref="Reset"/> to rewind the cursor and reuse the block, or <see cref="Dispose"/> to
+/// return the whole block to the backing allocator.
+/// </para>
+/// <para>
+/// The arena is not thread-safe. Instances of this type are meant to be confined to a single
+/// thread or externally synchronized.
 /// </para>
 /// </remarks>
-public readonly unsafe struct ArenaAllocator : IAllocator, IDisposable
+public sealed unsafe class ArenaAllocator : IAllocator, IDisposable
 {
-    private readonly ArenaState* _state;
+    private readonly IAllocator _backingAllocator;
+    private readonly byte* _base;
+    private readonly nuint _capacity;
+    private nuint _offset;
+    private bool _disposed;
 
-    /// <summary>Creates a new arena allocator with the specified initial capacity.</summary>
-    /// <param name="initialCapacityBytes">
-    /// Initial capacity in bytes for the first chunk. If zero, a default of 4096 bytes is used.
+    /// <summary>
+    /// Initializes a new instance of the <see cref="ArenaAllocator"/> class with the specified
+    /// capacity, taking the underlying block of memory from the specified backing allocator.
+    /// </summary>
+    /// <param name="sizeInBytes">
+    /// The total capacity of the arena in bytes. Must be greater than zero.
     /// </param>
-    /// <returns>A new <see cref="ArenaAllocator"/> instance.</returns>
-    /// <exception cref="OutOfMemoryException">Thrown when the native memory for the arena state or the initial chunk cannot be allocated.</exception>
-    public static ArenaAllocator Create(nuint initialCapacityBytes)
+    /// <param name="backingAllocator">
+    /// The allocator that provides the underlying block of memory. The arena requests the whole
+    /// block in a single allocation when it is constructed and returns it on <see cref="Dispose"/>.
+    /// </param>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="backingAllocator"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown when <paramref name="sizeInBytes"/> is zero.</exception>
+    /// <exception cref="OutOfMemoryException">Thrown when the backing allocator cannot satisfy the request for the whole block.</exception>
+    public ArenaAllocator(nuint sizeInBytes, IAllocator backingAllocator)
     {
-        if (initialCapacityBytes == 0)
+        ArgumentNullException.ThrowIfNull(backingAllocator);
+
+        if (sizeInBytes is 0)
         {
-            initialCapacityBytes = 4096; // Default to 4KB
+            throw new ArgumentOutOfRangeException(nameof(sizeInBytes), sizeInBytes, "The arena capacity must be greater than zero.");
         }
 
-        var state = (ArenaState*)NativeMemory.Alloc((nuint)sizeof(ArenaState));
-        state->CurrentChunk = (byte*)NativeMemory.Alloc(initialCapacityBytes);
-        state->CurrentOffset = 0;
-        state->Capacity = initialCapacityBytes;
-        state->Next = null;
-
-        return new ArenaAllocator(state);
+        _backingAllocator = backingAllocator;
+        _capacity = sizeInBytes;
+        _base = backingAllocator.Allocate<byte>(sizeInBytes).Pointer;
+        _offset = 0;
     }
 
-    private ArenaAllocator(ArenaState* state)
+    /// <summary>
+    /// Initializes a new instance of the <see cref="ArenaAllocator"/> class with the specified
+    /// capacity, backed by a <see cref="NativeAllocator"/>.
+    /// </summary>
+    /// <param name="sizeInBytes">
+    /// The total capacity of the arena in bytes. Must be greater than zero.
+    /// </param>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown when <paramref name="sizeInBytes"/> is zero.</exception>
+    /// <exception cref="OutOfMemoryException">Thrown when the underlying allocation fails.</exception>
+    public ArenaAllocator(nuint sizeInBytes)
+        : this(sizeInBytes, new NativeAllocator())
     {
-        _state = state;
     }
 
-    /// <summary>Gets the total number of bytes allocated in this arena.</summary>
+    /// <summary>
+    /// Gets the total capacity of the arena in bytes.
+    /// </summary>
     /// <value>
-    /// The sum of the bytes handed out across all chunks. The value is reset to zero by
-    /// <see cref="Reset"/> and increases as new allocations are made.
+    /// The number of bytes the arena was created with. The capacity never changes; the arena
+    /// does not grow.
     /// </value>
-    public nuint AllocatedBytes
-    {
-        get
-        {
-            nuint total = 0;
-            var chunk = _state;
-            while (chunk != null)
-            {
-                total += chunk->CurrentOffset;
-                chunk = chunk->Next;
-            }
-            return total;
-        }
-    }
+    public nuint Capacity => _capacity;
 
-    /// <summary>Gets the total capacity of this arena in bytes.</summary>
+    /// <summary>
+    /// Gets the number of bytes handed out by the arena so far.
+    /// </summary>
     /// <value>
-    /// The sum of the capacities of all chunks allocated so far, including chunks added as
-    /// the arena grew. The capacity never decreases after <see cref="Reset"/>.
+    /// The distance in bytes from the start of the underlying block to the end of the most
+    /// recently allocated region. This includes any alignment padding inserted between
+    /// allocations. The value is reset to zero by <see cref="Reset"/>.
     /// </value>
-    public nuint CapacityBytes
-    {
-        get
-        {
-            nuint total = 0;
-            var chunk = _state;
-            while (chunk != null)
-            {
-                total += chunk->Capacity;
-                chunk = chunk->Next;
-            }
-            return total;
-        }
-    }
+    public nuint AllocatedBytes => _offset;
 
-    /// <summary>Resets the arena, freeing all allocations at once.</summary>
-    /// <remarks>
-    /// <para>
-    /// This does not actually free the underlying native memory; the offsets of every chunk
-    /// are set back to zero, and the memory will be reused for subsequent allocations.
-    /// Because all chunks are visited, the cost is proportional to the number of chunks
-    /// rather than the number of allocations.
-    /// </para>
-    /// <para>
-    /// Every slice and pointer previously returned by this arena becomes invalid after this call.
-    /// </para>
-    /// </remarks>
-    public void Reset()
-    {
-        var chunk = _state;
-        while (chunk != null)
-        {
-            chunk->CurrentOffset = 0;
-            chunk = chunk->Next;
-        }
-    }
-
-    /// <summary>Frees all native memory associated with this arena.</summary>
-    /// <remarks>
-    /// After calling this, the arena cannot be used anymore. All pointers and slices previously
-    /// returned by the arena become dangling and must not be accessed.
-    /// <see cref="Dispose"/> does not clear the arena's internal state, so it must be called
-    /// exactly once for each arena created with <see cref="Create"/>; calling it more than once
-    /// results in undefined behavior.
-    /// </remarks>
-    public void Dispose()
-    {
-        var chunk = _state;
-        while (chunk != null)
-        {
-            var next = chunk->Next;
-            NativeMemory.Free(chunk->CurrentChunk);
-            NativeMemory.Free(chunk);
-            chunk = next;
-        }
-    }
+    /// <summary>
+    /// Gets the number of bytes still available in the arena.
+    /// </summary>
+    /// <value>
+    /// The difference between <see cref="Capacity"/> and <see cref="AllocatedBytes"/>. The value
+    /// is an upper bound: a single allocation may still fail if it does not fit after alignment.
+    /// </value>
+    public nuint RemainingBytes => _capacity - _offset;
 
     /// <summary>
     /// Allocates a contiguous block of unmanaged memory for the specified number of elements
@@ -145,126 +118,177 @@ public readonly unsafe struct ArenaAllocator : IAllocator, IDisposable
     /// <typeparam name="T">The unmanaged type of elements to allocate.</typeparam>
     /// <param name="elementCount">The number of elements of type <typeparamref name="T"/> to allocate.</param>
     /// <returns>
-    /// A <see cref="MemorySlice{T}"/> representing the allocated block. The returned memory is
-    /// not zero-initialized.
+    /// A <see cref="MemorySlice{T}"/> pointing at the next free region of the arena, with a
+    /// length of <paramref name="elementCount"/>. The returned memory is not zero-initialized.
     /// </returns>
-    /// <exception cref="OutOfMemoryException">Thrown when a new chunk or its backing native memory cannot be allocated.</exception>
+    /// <exception cref="ObjectDisposedException">Thrown when the arena has been disposed.</exception>
+    /// <exception cref="OutOfMemoryException">
+    /// Thrown when the request does not fit in the remaining space of the arena.
+    /// </exception>
     /// <remarks>
     /// <para>
-    /// The request is satisfied from the first chunk with enough remaining space. If no chunk
-    /// can fit the request, a new chunk is appended with a capacity of either twice the last
-    /// chunk's capacity or the requested size, whichever is larger.
+    /// The returned region starts at the first address in the arena that is suitably aligned for
+    /// <typeparamref name="T"/>, which may be preceded by padding bytes. The arena's cursor then
+    /// advances past the returned region, so the next allocation starts immediately after it.
     /// </para>
     /// <para>
-    /// Blocks are placed at the current offset of the selected chunk, with the byte size rounded
-    /// up to a multiple of <c>sizeof(T)</c>. The byte count is computed without overflow checking.
-    /// Allocated blocks are never reused until <see cref="Reset"/> or <see cref="Dispose"/> is called.
+    /// Requesting zero elements returns an empty slice at the current cursor position and
+    /// consumes no space.
+    /// </para>
+    /// <para>
+    /// When the request does not fit, the arena is left unchanged and the exception is thrown.
     /// </para>
     /// </remarks>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public MemorySlice<T> Allocate<T>(nuint elementCount) where T : unmanaged
     {
-        var byteCount = elementCount * (nuint)sizeof(T);
-        var alignedByteCount = AlignUp(byteCount, (nuint)sizeof(T));
+        ObjectDisposedException.ThrowIf(_disposed, this);
 
-        var chunk = _state;
-        while (true)
+        var alignment = (nuint)sizeof(T);
+        var baseAddress = (nuint)_base;
+        var endAddress = baseAddress + _capacity;
+        var currentAddress = baseAddress + _offset;
+
+        var remainder = currentAddress % alignment;
+        var alignedAddress = remainder is 0 ? currentAddress : currentAddress + (alignment - remainder);
+
+        if (alignedAddress > endAddress)
         {
-            var remaining = chunk->Capacity - chunk->CurrentOffset;
-            if (alignedByteCount <= remaining)
-            {
-                var pointer = chunk->CurrentChunk + chunk->CurrentOffset;
-                chunk->CurrentOffset += alignedByteCount;
-                return new MemorySlice<T>((T*)pointer, elementCount);
-            }
-
-            if (chunk->Next == null)
-            {
-                // Allocate new chunk with at least the requested size or double the current capacity
-                var newCapacity = chunk->Capacity * 2;
-                if (newCapacity < alignedByteCount)
-                {
-                    newCapacity = alignedByteCount;
-                }
-
-                var newChunk = (ArenaState*)NativeMemory.Alloc((nuint)sizeof(ArenaState));
-                newChunk->CurrentChunk = (byte*)NativeMemory.Alloc(newCapacity);
-                newChunk->CurrentOffset = 0;
-                newChunk->Capacity = newCapacity;
-                newChunk->Next = null;
-                chunk->Next = newChunk;
-            }
-
-            chunk = chunk->Next;
+            throw new OutOfMemoryException($"The arena cannot satisfy an allocation of {elementCount} elements of type {typeof(T).Name}: only {RemainingBytes} bytes remain.");
         }
+
+        if (elementCount is 0)
+        {
+            return new MemorySlice<T>((T*)alignedAddress, 0);
+        }
+
+        var availableBytes = endAddress - alignedAddress;
+
+        if (elementCount > availableBytes / alignment)
+        {
+            throw new OutOfMemoryException($"The arena cannot satisfy an allocation of {elementCount} elements of type {typeof(T).Name}: only {availableBytes} bytes remain.");
+        }
+
+        var byteCount = elementCount * alignment;
+        _offset = (alignedAddress - baseAddress) + byteCount;
+
+        return new MemorySlice<T>((T*)alignedAddress, elementCount);
     }
 
     /// <summary>
-    /// Frees an individual allocation. This implementation is a no-op.
+    /// Does nothing.
     /// </summary>
     /// <typeparam name="T">The unmanaged type of elements that were allocated.</typeparam>
-    /// <param name="pointer">Ignored. The pointer is not validated and no memory is released.</param>
+    /// <param name="pointer">
+    /// The pointer that would have been freed. It is ignored and is never validated.
+    /// </param>
     /// <remarks>
-    /// A bump-pointer arena cannot reclaim individual blocks. To release all allocations at once,
-    /// call <see cref="Reset"/>; to release the arena's native memory, call <see cref="Dispose"/>.
+    /// <para>
+    /// A bump allocator cannot release individual blocks, because the space they occupy may
+    /// already have been handed out to later allocations. To release every allocation at once,
+    /// call <see cref="Reset"/>; to release the arena's underlying block, call <see cref="Dispose"/>.
+    /// </para>
+    /// <para>
+    /// This method never throws, including after the arena has been disposed.
+    /// </para>
     /// </remarks>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Free<T>(T* pointer) where T : unmanaged
     {
-        // No-op for arena allocator. Use Reset() to free all allocations.
-        // Individual frees are not supported in a bump-pointer arena.
     }
 
     /// <summary>
-    /// Allocates a new block of the specified length from the arena. The previous contents are
-    /// not copied.
+    /// Always throws <see cref="NotSupportedException"/>.
     /// </summary>
-    /// <typeparam name="T">The unmanaged type of elements in the block.</typeparam>
-    /// <param name="pointer">
-    /// Ignored, other than accepting <see langword="null"/>. The arena does not track the length
-    /// of earlier allocations, so it cannot copy data from this pointer.
-    /// </param>
-    /// <param name="newLength">The number of elements of type <typeparamref name="T"/> to allocate in the new block.</param>
-    /// <returns>A <see cref="MemorySlice{T}"/> for the newly allocated block.</returns>
-    /// <exception cref="OutOfMemoryException">Thrown when a new chunk or its backing native memory cannot be allocated.</exception>
+    /// <typeparam name="T">The unmanaged type of elements in the memory block.</typeparam>
+    /// <param name="pointer">The pointer that would have been resized. It is ignored.</param>
+    /// <param name="elementCount">The requested number of elements. It is ignored.</param>
+    /// <exception cref="NotSupportedException">Always thrown.</exception>
     /// <remarks>
-    /// <para>
-    /// Because the arena does not record the size of previous allocations, this method cannot
-    /// preserve the old contents. If the data must be retained, copy it from the old block into
-    /// the returned slice before discarding the old pointer.
-    /// </para>
-    /// <para>
-    /// The previous block is not freed; it remains allocated until <see cref="Reset"/> or
-    /// <see cref="Dispose"/> is called.
-    /// </para>
+    /// The arena does not record the size of previous allocations, so it cannot copy the contents
+    /// of a block into a resized one. Requesting a new block through <see cref="Allocate{T}(nuint)"/>
+    /// and copying the data by hand is the supported alternative.
     /// </remarks>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public MemorySlice<T> Reallocate<T>(T* pointer, nuint newLength) where T : unmanaged
+    public MemorySlice<T> Reallocate<T>(T* pointer, nuint elementCount) where T : unmanaged
     {
-        // For arena allocator, we can't easily reallocate in place.
-        // Allocate new memory and copy.
-        var newSlice = Allocate<T>(newLength);
-        if (newLength > 0 && pointer != null)
+        throw new NotSupportedException($"{nameof(ArenaAllocator)} does not support reallocation. Allocate a new block and copy the data manually.");
+    }
+
+    /// <summary>
+    /// Rewinds the arena to the beginning of the underlying block, releasing every allocation
+    /// made so far while keeping the block itself allocated.
+    /// </summary>
+    /// <exception cref="ObjectDisposedException">Thrown when the arena has been disposed.</exception>
+    /// <remarks>
+    /// <para>
+    /// The contents of the underlying block are left untouched, so a subsequent allocation may
+    /// observe data from before the reset. The arena should be zeroed explicitly if stale data
+    /// must not be visible.
+    /// </para>
+    /// <para>
+    /// Every slice and pointer previously returned by this arena is invalidated by this call.
+    /// </para>
+    /// </remarks>
+    public void Reset()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        _offset = 0;
+    }
+
+    /// <summary>
+    /// Returns the underlying block of memory to the backing allocator and releases the arena.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Calling this method more than once has no effect. After the first call, the arena cannot
+    /// be used anymore and any further use throws an <see cref="ObjectDisposedException"/>.
+    /// </para>
+    /// <para>
+    /// Every slice and pointer previously returned by this arena becomes dangling and must not be
+    /// accessed.
+    /// </para>
+    /// </remarks>
+    public void Dispose()
+    {
+        ReleaseNativeMemory();
+
+        GC.SuppressFinalize(this);
+    }
+
+    /// <summary>
+    /// Releases the underlying block of memory if the arena was not disposed explicitly.
+    /// </summary>
+    /// <remarks>
+    /// This finalizer exists only as a safety net against leaking the underlying block when the
+    /// arena is garbage collected without being disposed. Prefer calling <see cref="Dispose"/>
+    /// explicitly, which also runs at a predictable point in time.
+    /// </remarks>
+    ~ArenaAllocator()
+    {
+        try
         {
-            // We don't know the old length, so we can't safely copy.
-            // This is a limitation of the arena allocator.
+            ReleaseNativeMemory();
         }
-        return newSlice;
+        catch
+        {
+            // A finalizer must never throw, as an escaping exception would terminate the process.
+        }
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static nuint AlignUp(nuint value, nuint alignment)
+    private void ReleaseNativeMemory()
     {
-        return (value + alignment - 1) & ~(alignment - 1);
-    }
+        if (_disposed)
+        {
+            return;
+        }
 
-    // Unmanaged struct allocated in native memory to avoid GC pressure
-    [StructLayout(LayoutKind.Sequential)]
-    private struct ArenaState
-    {
-        public byte* CurrentChunk;
-        public nuint CurrentOffset;
-        public nuint Capacity;
-        public ArenaState* Next;
+        _disposed = true;
+
+        if (_base is not null)
+        {
+            _backingAllocator.Free<byte>(_base);
+        }
     }
 }
