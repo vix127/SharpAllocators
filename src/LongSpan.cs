@@ -10,6 +10,7 @@ namespace SharpAllocators;
 /// <see cref="LongSpan{T}"/> represents a contiguous region of arbitrary memory. Unlike arrays, it can point to either managed
 /// or native memory, or to memory allocated on the stack. It is type-safe and memory-safe.
 /// </summary>
+/// <typeparam name="T">The type of the elements referenced by the span.</typeparam>
 public readonly ref struct LongSpan<T>
 {
     /// <summary>A byref or a native ptr.</summary>
@@ -55,12 +56,12 @@ public readonly ref struct LongSpan<T>
     {
         if (length < 0)
         {
-            throw new ArgumentOutOfRangeException(nameof(length), "Length cannot negative");
+            throw new ArgumentOutOfRangeException(nameof(length), "Length cannot be negative");
         }
 
         if (RuntimeHelpers.IsReferenceOrContainsReferences<T>())
         {
-            throw new ArgumentException("Generic type parameter T cannot be a refrence type or contain refrences", nameof(T));
+            throw new ArgumentException("Generic type parameter T cannot be a reference type or contain references", nameof(T));
         }
 
         _reference = ref *(T*)pointer;
@@ -70,8 +71,8 @@ public readonly ref struct LongSpan<T>
     /// <summary>
     /// Returns a reference to specified element of the Span.
     /// </summary>
-    /// <param name="index">The zero-based index.</param>
-    /// <returns></returns>
+    /// <param name="index">The zero-based index of the element.</param>
+    /// <returns>A reference to the element at <paramref name="index"/>.</returns>
     /// <exception cref="IndexOutOfRangeException">
     /// Thrown when index less than 0 or index greater than or equal to Length
     /// </exception>
@@ -82,7 +83,7 @@ public readonly ref struct LongSpan<T>
         {
             if ((ulong)index >= (ulong)_length)
             {
-                throw new IndexOutOfRangeException("Index cannot be less then zero or greater then or equal to length");
+                throw new IndexOutOfRangeException("Index cannot be less than zero or greater than or equal to length");
             }
 
             return ref Unsafe.Add(ref _reference, (nint)index); // right now this can cause UB on 32 bit systems
