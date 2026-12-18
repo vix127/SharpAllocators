@@ -17,6 +17,7 @@ The library consists of these core types in `src/`:
 | `MemorySlice<T>` | Readonly unsafe struct implementing `IMemorySlice<T, nuint>` |
 | `LongSpan<T>` | Ref struct representing contiguous memory (managed, native, or stack) with bounds checking |
 | `NativeAllocator` | `IAllocator` implementation using `System.Runtime.InteropServices.NativeMemory` |
+| `ArenaAllocator` | Fixed-capacity bump allocator handing out contiguous slices from a single block |
 
 Key design points:
 - Uses `nuint` for sizes to support large allocations on 64-bit
@@ -65,6 +66,7 @@ SharpAllocators/
 ├── LICENSE                        # MIT License
 └── src/
     ├── SharpAllocators.csproj     # Project config (net11.0, unsafe, nullable)
+    ├── ArenaAllocator.cs          # Fixed-capacity bump allocator
     ├── IAllocator.cs              # Allocator interface
     ├── IMemorySlice.cs            # Memory slice interface
     ├── LongSpan.cs                # Ref struct for memory spans
@@ -123,6 +125,31 @@ public T* Allocate<T>(Int64 count) where T : unmanaged
 #### Usage of var keyword
 
 **Use** the `var` keyword when the compiler allows it.
+
+#### Use `is` for constant comparisons
+
+When comparing a value against a constant, **use** the `is` pattern instead of `==` or `!=`.
+
+Correct:
+
+```csharp
+if (elementCount is 0)
+{
+    return new MemorySlice<T>((T*)pointer, 0);
+}
+```
+
+Incorrect:
+
+```csharp
+if (elementCount == 0)
+{
+    return new MemorySlice<T>((T*)pointer, 0);
+}
+```
+
+This also applies to null checks (`is null` / `is not null`) and to ternaries (`remainder is 0 ? a : b`).
+Comparisons between two non-constant expressions are unaffected.
 
 #### Documentation (doc) comments
 
