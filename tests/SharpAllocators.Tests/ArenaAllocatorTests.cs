@@ -2,8 +2,6 @@
 // Licensed under the MIT License. See LICENSE.txt in the project root for license information.
 
 using System;
-using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 using SharpAllocators;
 using Xunit;
 
@@ -12,164 +10,268 @@ namespace SharpAllocators.Tests;
 public unsafe class ArenaAllocatorTests
 {
     [Fact]
-    public void Create_WithDefaultCapacity_ShouldSucceed()
+    public void Constructor_ShouldAllocateTheWholeBlockFromTheBackingAllocator()
     {
-        using var arena = ArenaAllocator.Create(0);
-        Assert.Equal((nuint)4096, arena.CapacityBytes);
+        var backing = new RecordingAllocator();
+
+        using var arena = new ArenaAllocator(400, backing);
+
+        Assert.Equal(1, backing.AllocateCallCount);
+        Assert.Equal((nuint)400, backing.LastRequestedSize);
+        Assert.Equal((nuint)400, arena.Capacity);
         Assert.Equal((nuint)0, arena.AllocatedBytes);
+        Assert.Equal((nuint)400, arena.RemainingBytes);
     }
 
     [Fact]
-    public void Create_WithCustomCapacity_ShouldSucceed()
+    public void Allocate_SequentialAllocations_ShouldFillTheArena()
     {
-        using var arena = ArenaAllocator.Create(1024);
-        Assert.Equal((nuint)1024, arena.CapacityBytes);
+        using var arena = new ArenaAllocator(400);
+
+        var integers = arena.Allocate<int>(50);
+        var bytes = arena.Allocate<byte>(200);
+
+        Assert.Equal((nuint)50, integers.Length);
+        Assert.Equal((nuint)200, bytes.Length);
+        Assert.Equal((nuint)400, arena.AllocatedBytes);
+        Assert.Equal((nuint)0, arena.RemainingBytes);
+    }
+
+    [Fact]
+    public void Allocate_SequentialAllocations_ShouldReturnContiguousMemory()
+    {
+        using var arena = new ArenaAllocator(400);
+
+        var first = arena.Allocate<int>(50);
+        var second = arena.Allocate<byte>(200);
+
+        Assert.Equal((IntPtr)((byte*)first.Pointer + 200), (IntPtr)second.Pointer);
+    }
+
+    [Fact]
+    public void Allocate_WhenTheArenaIsFull_ShouldThrowAndLeaveTheArenaUnchanged()
+    {
+        using var arena = new ArenaAllocator(400);
+
+        arena.Allocate<int>(50);
+        arena.Allocate<byte>(200);
+
+        Assert.Throws<OutOfMemoryException>(() =>
+        {
+            arena.Allocate<byte>(1);
+        });
+
+        Assert.Equal((nuint)400, arena.AllocatedBytes);
+    }
+
+    [Fact]
+    public void Allocate_RequestLargerThanTheArena_ShouldThrowAndLeaveTheArenaUnchanged()
+    {
+        using var arena = new ArenaAllocator(400);
+
+        Assert.Throws<OutOfMemoryException>(() =>
+        {
+            arena.Allocate<byte>(401);
+        });
+
         Assert.Equal((nuint)0, arena.AllocatedBytes);
+        Assert.Equal((nuint)400, arena.RemainingBytes);
     }
 
     [Fact]
-    public void Allocate_SingleAllocation_ShouldSucceed()
+    public void Allocate_AfterAMisalignedAllocation_ShouldReturnAlignedMemory()
     {
-        using var arena = ArenaAllocator.Create(1024);
-        var slice = arena.Allocate<int>(10);
+        using var arena = new ArenaAllocator(400);
 
-        Assert.Equal((nuint)10, slice.Length);
-        Assert.NotEqual(IntPtr.Zero, (IntPtr)slice.Pointer);
-        Assert.Equal((nuint)(10 * sizeof(int)), slice.ByteLength);
-        Assert.Equal((nuint)(10 * sizeof(int)), arena.AllocatedBytes);
+        var first = arena.Allocate<byte>(1);
+        var second = arena.Allocate<int>(1);
+
+        Assert.Equal(0UL, (ulong)(nuint)second.Pointer % 4);
+        Assert.True((nuint)second.Pointer > (nuint)first.Pointer);
+        Assert.Equal((nuint)((nuint)second.Pointer - (nuint)first.Pointer) + 4, arena.AllocatedBytes);
     }
 
     [Fact]
-    public void Allocate_MultipleAllocations_ShouldSucceed()
+    public void Reset_ShouldRewindTheArenaAndAllowReuse()
     {
-        using var arena = ArenaAllocator.Create(1024);
-        var slice1 = arena.Allocate<int>(10);
-        var slice2 = arena.Allocate<long>(5);
-        var slice3 = arena.Allocate<byte>(100);
+        using var arena = new ArenaAllocator(400);
 
-        Assert.Equal((nuint)10, slice1.Length);
-        Assert.Equal((nuint)5, slice2.Length);
-        Assert.Equal((nuint)100, slice3.Length);
-        Assert.Equal(
-            (nuint)(10 * sizeof(int) + 5 * sizeof(long) + 100 * sizeof(byte)),
-            arena.AllocatedBytes);
-    }
-
-    [Fact]
-    public void Reset_ShouldFreeAllAllocations()
-    {
-        using var arena = ArenaAllocator.Create(1024);
-        arena.Allocate<int>(100);
-        arena.Allocate<long>(50);
-
-        Assert.True(arena.AllocatedBytes > 0);
+        var first = arena.Allocate<int>(50);
+        arena.Allocate<byte>(200);
 
         arena.Reset();
 
         Assert.Equal((nuint)0, arena.AllocatedBytes);
-        Assert.Equal((nuint)1024, arena.CapacityBytes);
+        Assert.Equal((nuint)400, arena.RemainingBytes);
+
+        var reused = arena.Allocate<int>(50);
+
+        Assert.Equal((IntPtr)first.Pointer, (IntPtr)reused.Pointer);
+        Assert.Equal((nuint)200, arena.AllocatedBytes);
     }
 
     [Fact]
-    public void Allocate_AfterReset_ShouldReuseMemory()
+    public void Dispose_ShouldFreeTheBlockExactlyOnce()
     {
-        using var arena = ArenaAllocator.Create(1024);
-        var slice1 = arena.Allocate<int>(10);
-        var firstPointer = (IntPtr)slice1.Pointer;
-
-        arena.Reset();
-
-        var slice2 = arena.Allocate<int>(10);
-        var secondPointer = (IntPtr)slice2.Pointer;
-
-        // After reset, the same memory should be reused
-        Assert.Equal(firstPointer, secondPointer);
-    }
-
-    [Fact]
-    public void Allocate_LargeAllocation_ShouldGrowArena()
-    {
-        using var arena = ArenaAllocator.Create(64); // Very small initial capacity
-        var slice = arena.Allocate<int>(1000); // Needs 4000 bytes
-
-        Assert.Equal((nuint)1000, slice.Length);
-        Assert.NotEqual(IntPtr.Zero, (IntPtr)slice.Pointer);
-        Assert.True(arena.CapacityBytes >= 4000);
-    }
-
-    [Fact]
-    public void Dispose_ShouldFreeMemory()
-    {
-        var arena = ArenaAllocator.Create(1024);
-        arena.Allocate<int>(100);
-        var allocatedBefore = arena.AllocatedBytes;
-
-        Assert.True(allocatedBefore > 0);
+        var backing = new RecordingAllocator();
+        var arena = new ArenaAllocator(400, backing);
+        var basePointer = backing.LastAllocatedPointer;
 
         arena.Dispose();
+        arena.Dispose();
 
-        // After dispose, accessing the arena is undefined behavior,
-        // but we can at least verify the method runs without throwing
+        Assert.Equal(1, backing.FreeCallCount);
+        Assert.Equal(basePointer, backing.LastFreedPointer);
     }
 
     [Fact]
-    public void Free_IsNoOp()
+    public void Allocate_AfterDispose_ShouldThrow()
     {
-        using var arena = ArenaAllocator.Create(1024);
-        var slice = arena.Allocate<int>(10);
-        var allocatedBefore = arena.AllocatedBytes;
+        var arena = new ArenaAllocator(400);
+        arena.Dispose();
+
+        Assert.Throws<ObjectDisposedException>(() =>
+        {
+            arena.Allocate<byte>(1);
+        });
+    }
+
+    [Fact]
+    public void Reset_AfterDispose_ShouldThrow()
+    {
+        var arena = new ArenaAllocator(400);
+        arena.Dispose();
+
+        Assert.Throws<ObjectDisposedException>(() =>
+        {
+            arena.Reset();
+        });
+    }
+
+    [Fact]
+    public void Free_ShouldNotChangeTheAllocatedBytes()
+    {
+        using var arena = new ArenaAllocator(400);
+
+        var slice = arena.Allocate<int>(50);
 
         arena.Free(slice.Pointer);
 
-        // Free should be a no-op for arena allocator
-        Assert.Equal(allocatedBefore, arena.AllocatedBytes);
+        Assert.Equal((nuint)200, arena.AllocatedBytes);
     }
 
     [Fact]
-    public void Reallocate_ShouldAllocateNewMemory()
+    public void Reallocate_ShouldThrowNotSupportedException()
     {
-        using var arena = ArenaAllocator.Create(1024);
-        var slice1 = arena.Allocate<int>(10);
-        var originalPointer = (IntPtr)slice1.Pointer;
+        using var arena = new ArenaAllocator(400);
 
-        var slice2 = arena.Reallocate<int>(slice1.Pointer, 20);
+        var slice = arena.Allocate<int>(50);
 
-        Assert.Equal((nuint)20, slice2.Length);
-        Assert.NotEqual(IntPtr.Zero, (IntPtr)slice2.Pointer);
-        // Reallocate in arena creates new allocation, doesn't extend in place
-        Assert.NotEqual(originalPointer, (IntPtr)slice2.Pointer);
+        Assert.Throws<NotSupportedException>(() =>
+        {
+            arena.Reallocate(slice.Pointer, 100);
+        });
     }
 
     [Fact]
-    public void Allocate_VariousTypes_ShouldWork()
+    public void Allocate_ZeroElements_ShouldReturnAnEmptySliceAndConsumeNoSpace()
     {
-        using var arena = ArenaAllocator.Create(4096);
+        using var arena = new ArenaAllocator(400);
 
-        var intSlice = arena.Allocate<int>(10);
-        var longSlice = arena.Allocate<long>(10);
-        var doubleSlice = arena.Allocate<double>(10);
-        var byteSlice = arena.Allocate<byte>(100);
+        var slice = arena.Allocate<byte>(0);
 
-        Assert.Equal((nuint)10, intSlice.Length);
-        Assert.Equal((nuint)10, longSlice.Length);
-        Assert.Equal((nuint)10, doubleSlice.Length);
-        Assert.Equal((nuint)100, byteSlice.Length);
-    }
-
-    [Fact]
-    public void AllocatedBytes_ShouldTrackCorrectly()
-    {
-        using var arena = ArenaAllocator.Create(4096);
-
+        Assert.Equal((nuint)0, slice.Length);
         Assert.Equal((nuint)0, arena.AllocatedBytes);
+        Assert.Equal((nuint)400, arena.RemainingBytes);
+    }
 
-        arena.Allocate<int>(10); // 40 bytes
-        Assert.Equal((nuint)40, arena.AllocatedBytes);
+    [Fact]
+    public void Allocate_OverACustomBackingAllocator_ShouldUseTheSuppliedAllocator()
+    {
+        var backing = new RecordingAllocator();
 
-        arena.Allocate<long>(5); // 40 bytes
-        Assert.Equal((nuint)80, arena.AllocatedBytes);
+        using var arena = new ArenaAllocator(1024, backing);
 
-        arena.Allocate<byte>(100); // 100 bytes
-        Assert.Equal((nuint)180, arena.AllocatedBytes);
+        arena.Allocate<byte>(10);
+
+        Assert.Equal(1, backing.AllocateCallCount);
+        Assert.Equal((nuint)1024, backing.LastRequestedSize);
+        Assert.Equal(0, backing.FreeCallCount);
+    }
+
+    [Fact]
+    public void Allocate_OverAnOuterArena_ShouldLandInsideTheOuterArena()
+    {
+        using var outer = new ArenaAllocator(1024);
+        var outerFirst = outer.Allocate<int>(1);
+        var outerBase = (nuint)outerFirst.Pointer - 4;
+
+        using var inner = new ArenaAllocator(256, outer);
+        var innerSlice = inner.Allocate<byte>(10);
+
+        Assert.True((nuint)innerSlice.Pointer >= outerBase);
+        Assert.True((nuint)innerSlice.Pointer + 10 <= outerBase + 1024);
+        Assert.Equal((nuint)4 + 256, outer.AllocatedBytes);
+    }
+
+    [Fact]
+    public void Constructor_WithZeroSize_ShouldThrow()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+        {
+            using var arena = new ArenaAllocator(0);
+        });
+    }
+
+    [Fact]
+    public void Constructor_WithNullBackingAllocator_ShouldThrow()
+    {
+        Assert.Throws<ArgumentNullException>(() =>
+        {
+            using var arena = new ArenaAllocator(400, null!);
+        });
+    }
+
+    /// <summary>
+    /// An <see cref="IAllocator"/> that records how it is used, so tests can observe the
+    /// interaction between an arena and the allocator backing it.
+    /// </summary>
+    private sealed class RecordingAllocator : IAllocator
+    {
+        private readonly IAllocator _inner = new NativeAllocator();
+
+        public int AllocateCallCount { get; private set; }
+
+        public int FreeCallCount { get; private set; }
+
+        public nuint LastRequestedSize { get; private set; }
+
+        public IntPtr LastAllocatedPointer { get; private set; }
+
+        public IntPtr LastFreedPointer { get; private set; }
+
+        public MemorySlice<T> Allocate<T>(nuint elementCount) where T : unmanaged
+        {
+            AllocateCallCount++;
+            LastRequestedSize = elementCount * (nuint)sizeof(T);
+
+            var slice = _inner.Allocate<T>(elementCount);
+            LastAllocatedPointer = (IntPtr)slice.Pointer;
+
+            return slice;
+        }
+
+        public void Free<T>(T* pointer) where T : unmanaged
+        {
+            FreeCallCount++;
+            LastFreedPointer = (IntPtr)pointer;
+
+            _inner.Free(pointer);
+        }
+
+        public MemorySlice<T> Reallocate<T>(T* pointer, nuint elementCount) where T : unmanaged
+        {
+            return _inner.Reallocate(pointer, elementCount);
+        }
     }
 }
